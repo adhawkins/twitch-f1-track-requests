@@ -240,7 +240,7 @@ function renderRequests() {
 			complete.addEventListener("click", async () => {
 				complete.disabled = true;
 				try {
-					await api(`/api/requests/${encodeURIComponent(request.id)}/complete`, { method: "POST" });
+					await api(`/api/web/requests/${encodeURIComponent(request.id)}/complete`, { method: "POST" });
 					await refresh();
 					showNotice(`${request.trackName} added to the track list.`);
 				} catch (error) {
@@ -259,7 +259,7 @@ function renderRequestForm() {
 	const loggedIn = Boolean(state.currentUser);
 	const noMoreTracks = state.requests.length >= state.tracks.length;
 	const requestLimitReached = state.alreadyRequested && !state.isModerator;
-	const canRequest = loggedIn && state.trackSelectionEnabled && state.requestsEnabled
+	const canRequest = loggedIn && state.trackSelectionEnabled && (state.requestsEnabled || state.isStreamer)
 		&& !requestLimitReached && !noMoreTracks;
 	const assignmentNeedsChatter = state.isModerator && assignTrackCheckbox.checked;
 	const assignedUserSelected = !assignmentNeedsChatter || Boolean(recentChatterSelect.value);
@@ -269,8 +269,8 @@ function renderRequestForm() {
 	if (!state.trackSelectionEnabled) {
 		requestState.textContent = "Track selection is only available during F1 Open Lobby Streams.";
 		requestState.hidden = false;
-	} else if (!state.requestsEnabled) {
-		requestState.textContent = "Not accepting any more track requests.";
+	} else if (!state.requestsEnabled && !state.isStreamer) {
+		requestState.textContent = "Not accepting new requests. The channel owner can still request tracks.";
 		requestState.hidden = false;
 	} else if (requestLimitReached) {
 		requestState.textContent = "You have already selected a track. A moderator can allow new requests.";
@@ -368,7 +368,7 @@ function renderModeratorTools() {
 					: "button button-outline button-small",
 				path: `/api/moderator/requests/${state.requestsEnabled ? "disable" : "enable"}`,
 				confirm: state.requestsEnabled
-					? "Disable new requests? The rest of the web interface and current queue will remain visible."
+					? "Disable new requests for everyone except the channel owner? The rest of the web interface and current queue will remain visible."
 					: "Enable new requests?",
 				success: state.requestsEnabled ? "New requests disabled." : "New requests enabled.",
 			},

@@ -64,6 +64,16 @@ node server.js --verbose
 
 When using the npm start script, pass the option through with
 `npm start -- --verbose`. Server errors remain logged without this option.
+To log each Twitch EventSub keepalive and the interval since the previous one,
+start the server with `--log-keepalives`. This can be used without `--verbose`:
+
+```sh
+node server.js --log-keepalives
+```
+
+With npm, use `npm start -- --log-keepalives`. Keepalive timeout and socket
+refresh events continue to be logged without either option.
+
 To enable browser diagnostics, add the `verbose` query parameter to the page
 URL, for example `https://trackrequests.gently.org.uk:7000/?verbose`, then check
 the browser developer console. Remove the parameter to disable browser logs.
@@ -218,8 +228,9 @@ available again, and clears viewer limits. Allowing new requests clears viewer
 limits while keeping the current queue intact.
 Disabling track selection hides the picker and rejects requests from both chat
 and the web form. Disabling new requests keeps the web interface and picker
-visible but rejects new requests from chat and the web form. These switches are
-independent and reset to enabled when the server restarts.
+visible and rejects new requests from chat and the web form, except requests
+submitted by the channel owner. These switches are independent and reset to
+enabled when the server restarts.
 
 The specific request ID is the `id` field on an item returned by
 `GET /api/state`. The `complete-next` endpoint completes the next request that
@@ -247,6 +258,7 @@ requirements. Viewers can request a track with:
 !track <track name>
 !added <track name>
 !tracks
+!trackrequests
 !tracksclear
 !tracksnewrequests
 !trackselectionoff
@@ -264,7 +276,9 @@ whispers from strangers.
 
 `!tracksclear` clears the track list and resets request limits.
 `!tracksnewrequests` resets request limits while keeping the current track list.
-These commands and the track-selection/request availability switches are
+`!trackrequests` lists requested tracks, who requested them, and whether each
+track has been marked as added.
+The reset commands and the track-selection/request availability switches are
 available to channel moderators only. `!trackselectionoff` and
 `!trackselectionon` disable and enable the track picker for everyone.
 `!requestsdisable` and `!requestsenable` disable and enable new requests without
@@ -293,9 +307,12 @@ to chatters seen during the last 30 minutes (up to the 100 most recent); an
 assigned request counts toward that chatter's one-request limit. The moderator
 assignment checkbox and chatter list are available in the web request form.
 
-Requests, login sessions, and user request limits are held in memory and are
-cleared when the server restarts. Twitch account authorizations persist in
-`track-requests/.track-request-auth.json`.
+Track requests (including requester details), user request limits, and track
+selection/request-queue availability persist in `.track-request-state.json`
+beside `server.js`. The file is private, excluded by Git, and restored at startup;
+changes are sent to connected clients. Login sessions and recent chatter history
+remain in memory and are cleared when the server restarts. Twitch account
+authorizations persist separately in `.track-request-auth.json`.
 
 ### Stream Deck plugin
 

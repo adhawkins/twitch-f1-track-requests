@@ -38,6 +38,7 @@ const tracks = [
 	{ id: "imola", name: "Imola", countryCode: "IT" },
 ];
 const verbose = process.argv.includes("--verbose");
+const logKeepalives = process.argv.includes("--log-keepalives");
 const clientId = config.twitch && config.twitch.clientId;
 const clientSecret = config.twitch && config.twitch.clientSecret;
 const baseUrl = config.baseUrl;
@@ -47,6 +48,7 @@ const whisperScopes = ["user:manage:whispers"];
 const chatBotScopes = ["user:bot"];
 const channelBotScopes = ["channel:bot"];
 const streamerAuthFile = path.join(__dirname, ".track-request-auth.json");
+const requestStateFile = path.join(__dirname, ".track-request-state.json");
 const sessionLifetime = 12 * 60 * 60 * 1000;
 const csrfHeader = "x-csrf-token";
 const sessions = new Map();
@@ -221,12 +223,23 @@ let chatSendQueue = [];
 let chatSendTimer;
 let chatSendInProgress = false;
 let eventSubReconnectUrl;
+let eventSubKeepaliveTimer;
+let eventSubKeepaliveSocket;
+let eventSubKeepaliveTimeoutSeconds;
+let eventSubLastKeepaliveSocket;
+let eventSubLastKeepaliveAt;
+let eventSubHasConnected = false;
+const eventSubKeepaliveGraceMs = 2000;
 let whisperSendQueue = Promise.resolve();
 let lastWhisperSentAt = 0;
 
+function logAlways(event, details = {}) {
+	console.info("[track-requests]", JSON.stringify({ timestamp: new Date().toISOString(), event, ...details }));
+}
+
 function log(event, details = {}) {
 	if (!verbose) return;
-	console.info("[track-requests]", JSON.stringify({ timestamp: new Date().toISOString(), event, ...details }));
+	logAlways(event, details);
 }
 
 class HttpError extends Error {
@@ -416,6 +429,99 @@ function loadAuthorizations() {
 	return { broadcaster, chat };
 }
 
+function persistRequestState(overrides = {}) {
+	const state = {
+		version: 1,
+		channel: config.channel.toLowerCase(),
+		requests: overrides.requests ?? requests,
+		requestedUsers: [...(overrides.requestedUsers ?? requestedUsers)],
+		trackSelectionEnabled: overrides.trackSelectionEnabled ?? trackSelectionEnabled,
+		requestsEnabled: overrides.requestsEnabled ?? requestsEnabled,
+	};
+	const temporaryFile = `${requestStateFile}.${process.pid}.${randomToken()}.tmp`;
+	try {
+		fs.writeFileSync(temporaryFile, `${JSON.stringify(state, null, 2)}\n`, {
+			encoding: "utf8",
+			flag: "wx",
+			mode: 0o600,
+		});
+		fs.chmodSync(temporaryFile, 0o600);
+		fs.renameSync(temporaryFile, requestStateFile);
+	} catch (error) {
+		try {
+			fs.unlinkSync(temporaryFile);
+		} catch (cleanupError) {
+			if (cleanupError.code !== "ENOENT") {
+				log("request.state.cleanup_error", { message: cleanupError.message });
+			}
+		}
+		throw new Error(`Could not securely save the track request state: ${error.message}`);
+	}
+}
+
+function loadRequestState() {
+	let contents;
+	try {
+		contents = fs.readFileSync(requestStateFile, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return;
+		throw new Error(`Could not read ${path.basename(requestStateFile)}: ${error.message}`);
+	}
+	try {
+		fs.chmodSync(requestStateFile, 0o600);
+	} catch (error) {
+		throw new Error(`Could not restrict access to ${path.basename(requestStateFile)}: ${error.message}`);
+	}
+
+	let storedState;
+	try {
+		storedState = JSON.parse(contents);
+	} catch {
+		throw new Error(`${path.basename(requestStateFile)} is not valid JSON. Fix or remove it to start with an empty track request state.`);
+	}
+	if (!storedState || storedState.version !== 1 || typeof storedState.channel !== "string") {
+		throw new Error(`${path.basename(requestStateFile)} has an invalid state. Remove it to start with an empty track request state.`);
+	}
+	if (storedState.channel.toLowerCase() !== config.channel.toLowerCase()) {
+		logAlways("request.state.channel_mismatch", {
+			configuredChannel: config.channel,
+			action: "ignoring stored request state",
+		});
+		return;
+	}
+	const isNullableString = value => value === null || typeof value === "string";
+	const validRequests = Array.isArray(storedState.requests) && storedState.requests.every(request =>
+		request && typeof request.id === "string"
+		&& typeof request.trackId === "string"
+		&& typeof request.trackName === "string"
+		&& typeof request.countryCode === "string"
+		&& typeof request.userId === "string"
+		&& isNullableString(request.requesterLogin)
+		&& typeof request.requestedBy === "string"
+		&& isNullableString(request.requestedFor)
+		&& isNullableString(request.requesterAvatarUrl)
+		&& typeof request.completed === "boolean"
+		&& typeof request.createdAt === "string"
+		&& (request.completedAt === undefined || typeof request.completedAt === "string"));
+	if (!validRequests || !Array.isArray(storedState.requestedUsers)
+		|| !storedState.requestedUsers.every(userId => typeof userId === "string")
+		|| typeof storedState.trackSelectionEnabled !== "boolean"
+		|| typeof storedState.requestsEnabled !== "boolean") {
+		throw new Error(`${path.basename(requestStateFile)} has invalid state data. Remove it to start with an empty track request state.`);
+	}
+
+	requests.push(...storedState.requests);
+	for (const userId of storedState.requestedUsers) requestedUsers.add(userId);
+	trackSelectionEnabled = storedState.trackSelectionEnabled;
+	requestsEnabled = storedState.requestsEnabled;
+	logAlways("request.state.loaded", {
+		requestCount: requests.length,
+		requestLimitCount: requestedUsers.size,
+		trackSelectionEnabled,
+		requestsEnabled,
+	});
+}
+
 function sendJson(response, status, value) {
 	response.writeHead(status, {
 		"Content-Type": "application/json; charset=utf-8",
@@ -538,6 +644,7 @@ function requireHttpApiToken(request) {
 function resetTrackList() {
 	const previousRequestCount = requests.length;
 	const previousLimitCount = requestedUsers.size;
+	persistRequestState({ requests: [], requestedUsers: new Set() });
 	requests.length = 0;
 	requestedUsers.clear();
 	broadcastApiConfigurationState();
@@ -547,6 +654,7 @@ function resetTrackList() {
 
 function allowNewRequests() {
 	const previousLimitCount = requestedUsers.size;
+	persistRequestState({ requestedUsers: new Set() });
 	requestedUsers.clear();
 	broadcastApiConfigurationState();
 	log("requests.reopened", { previousLimitCount, requestedTrackCount: requests.length });
@@ -555,6 +663,7 @@ function allowNewRequests() {
 
 function setTrackSelectionEnabled(enabled) {
 	const changed = trackSelectionEnabled !== enabled;
+	if (changed) persistRequestState({ trackSelectionEnabled: enabled });
 	trackSelectionEnabled = enabled;
 	if (changed) broadcastApiConfigurationState();
 	log("track-selection.updated", { enabled });
@@ -565,6 +674,7 @@ function setTrackSelectionEnabled(enabled) {
 
 function setRequestsEnabled(enabled) {
 	const changed = requestsEnabled !== enabled;
+	if (changed) persistRequestState({ requestsEnabled: enabled });
 	requestsEnabled = enabled;
 	if (changed) broadcastApiConfigurationState();
 	log("requests.updated", { enabled });
@@ -577,8 +687,14 @@ function completeRequest(requestId) {
 	const item = requests.find(entry => entry.id === requestId);
 	if (!item) throw new HttpError(404, "That track request no longer exists.");
 	if (!item.completed) {
+		const completedAt = new Date().toISOString();
+		persistRequestState({
+			requests: requests.map(request => request === item
+				? { ...request, completed: true, completedAt }
+				: request),
+		});
 		item.completed = true;
-		item.completedAt = new Date().toISOString();
+		item.completedAt = completedAt;
 		broadcastApiConfigurationState();
 	}
 	return item;
@@ -840,6 +956,34 @@ function queueTrackList(displayName) {
 	for (const message of messages) queueChatMessage(message);
 }
 
+function queueTrackRequests(displayName) {
+	if (!requests.length) {
+		queueChatMessage(`@${displayName}, no tracks have been requested.`);
+		return;
+	}
+	const messages = [];
+	const prefixes = [`@${displayName}, track requests: `, "Track requests (cont.): "];
+	let prefix = prefixes[0];
+	let current = prefix;
+	for (const request of requests) {
+		const requester = request.requestedFor
+			? `${request.requestedBy} for ${request.requestedFor}`
+			: request.requestedBy;
+		const status = request.completed ? " [added]" : "";
+		const entry = `${request.trackName} (requested by ${requester})${status}`;
+		const separator = current === prefix ? "" : "; ";
+		if (current.length + separator.length + entry.length > 450 && current !== prefix) {
+			messages.push(current);
+			prefix = prefixes[1];
+			current = prefix;
+		}
+		const nextSeparator = current === prefix ? "" : "; ";
+		current += `${nextSeparator}${entry}`;
+	}
+	if (current !== prefix) messages.push(current);
+	for (const message of messages) queueChatMessage(message);
+}
+
 function recordRecentChatter(tags, username) {
 	const userId = tags["user-id"];
 	if (!userId) return;
@@ -1017,11 +1161,12 @@ function resolveRequestedTrack(trackName) {
 
 function createTrackRequest(actor, track, moderator, source = "chat", assignedUser) {
 	const requester = assignedUser || actor;
+	const isChannelOwner = actor.login.toLowerCase() === config.channel.toLowerCase();
 	if (!trackSelectionEnabled) {
 		log("request.rejected", { reason: "track-selection-disabled", trackId: track.id, source });
 		throw new HttpError(409, "Track selection is currently disabled.");
 	}
-	if (!requestsEnabled) {
+	if (!requestsEnabled && !isChannelOwner) {
 		log("request.rejected", { reason: "requests-disabled", trackId: track.id, source });
 		throw new HttpError(409, "New track requests are currently disabled.");
 	}
@@ -1035,7 +1180,7 @@ function createTrackRequest(actor, track, moderator, source = "chat", assignedUs
 		log("request.rejected", { reason: "track-unavailable", trackId: track.id, source });
 		throw new HttpError(409, "That track has already been requested.");
 	}
-	requests.push({
+	const request = {
 		id: crypto.randomUUID(),
 		trackId: track.id,
 		trackName: track.name,
@@ -1047,7 +1192,14 @@ function createTrackRequest(actor, track, moderator, source = "chat", assignedUs
 		requesterAvatarUrl: requester.profileImageUrl || null,
 		completed: false,
 		createdAt: new Date().toISOString(),
+	};
+	const nextRequestedUsers = new Set(requestedUsers);
+	nextRequestedUsers.add(requester.id);
+	persistRequestState({
+		requests: [...requests, request],
+		requestedUsers: nextRequestedUsers,
 	});
+	requests.push(request);
 	requestedUsers.add(requester.id);
 	broadcastApiConfigurationState();
 	log("request.accepted", {
@@ -1109,6 +1261,10 @@ async function handleChatMessage(tags, username, message) {
 		queueTrackList(tags["display-name"] || username);
 		return;
 	}
+	if (/^!trackrequests\s*$/i.test(message)) {
+		queueTrackRequests(tags["display-name"] || username);
+		return;
+	}
 	const addedCommand = message.match(/^!added(?:\s+(.+))?$/i);
 	if (addedCommand) {
 		const displayName = tags["display-name"] || username;
@@ -1167,6 +1323,7 @@ async function handleChatMessage(tags, username, message) {
 			"!track <track name> - request a track.",
 			"!track <track name> @username - request a track for a recent chatter (moderators only).",
 			"!tracks - list the configured tracks.",
+			"!trackrequests - list requested tracks and who requested them.",
 			"!added <track name> - mark a queued track as added (moderators only).",
 			"!tracksclear - clear the track list and reset request limits (moderators only).",
 			"!tracksnewrequests - reset request limits and keep the current queue (moderators only).",
@@ -1275,18 +1432,78 @@ async function createChatSubscription(sessionId) {
 	});
 }
 
+function clearEventSubKeepaliveTimeout(socket) {
+	if (!socket || eventSubKeepaliveSocket !== socket) return;
+	if (eventSubKeepaliveTimer) clearTimeout(eventSubKeepaliveTimer);
+	eventSubKeepaliveTimer = undefined;
+	eventSubKeepaliveSocket = undefined;
+	eventSubKeepaliveTimeoutSeconds = undefined;
+	if (eventSubLastKeepaliveSocket === socket) {
+		eventSubLastKeepaliveSocket = undefined;
+		eventSubLastKeepaliveAt = undefined;
+	}
+}
+
+function resetEventSubKeepaliveTimeout(socket) {
+	if (eventSubSocket !== socket || eventSubKeepaliveSocket !== socket
+		|| !eventSubKeepaliveTimeoutSeconds) return;
+	if (eventSubKeepaliveTimer) clearTimeout(eventSubKeepaliveTimer);
+	const timeoutSeconds = eventSubKeepaliveTimeoutSeconds;
+	eventSubKeepaliveTimer = setTimeout(() => {
+		if (eventSubSocket !== socket || eventSubKeepaliveSocket !== socket) return;
+		eventSubKeepaliveTimer = undefined;
+		logAlways("chat.eventsub.keepalive.timeout", {
+			channel: config.channel,
+			timeoutSeconds,
+			graceMs: eventSubKeepaliveGraceMs,
+			action: "terminating socket",
+		});
+		chatConnected = false;
+		if (chatConnectionState !== "needs-authorization") {
+			chatConnectionState = "disconnected";
+		}
+		eventSubReconnectUrl = undefined;
+		socket.terminate();
+	}, timeoutSeconds * 1000 + eventSubKeepaliveGraceMs);
+	eventSubKeepaliveTimer.unref();
+}
+
+function startEventSubKeepaliveTimeout(socket, timeoutSeconds) {
+	clearEventSubKeepaliveTimeout(eventSubKeepaliveSocket);
+	eventSubKeepaliveSocket = socket;
+	eventSubKeepaliveTimeoutSeconds = timeoutSeconds;
+	eventSubLastKeepaliveSocket = socket;
+	eventSubLastKeepaliveAt = undefined;
+	resetEventSubKeepaliveTimeout(socket);
+}
+
 function processEventSubNotification(payload) {
 	const metadata = payload.metadata || {};
 	if (metadata.message_type === "session_welcome") {
-		const sessionId = payload.payload && payload.payload.session
-			&& payload.payload.session.id;
-		if (!payload.resuming && !sessionId) {
+		const session = payload.payload && payload.payload.session;
+		const sessionId = session && session.id;
+		const keepaliveTimeoutSeconds = session && session.keepalive_timeout_seconds;
+		if ((!payload.resuming && !sessionId)
+			|| !Number.isFinite(keepaliveTimeoutSeconds) || keepaliveTimeoutSeconds <= 0) {
 			chatConnected = false;
 			chatConnectionState = "disconnected";
-			log("chat.eventsub.invalid_welcome");
+			logAlways("chat.eventsub.invalid_welcome", {
+				hasSessionId: Boolean(sessionId),
+				keepaliveTimeoutSeconds: Number.isFinite(keepaliveTimeoutSeconds)
+					? keepaliveTimeoutSeconds
+					: null,
+			});
 			payload.socket.close();
 			return;
 		}
+		startEventSubKeepaliveTimeout(payload.socket, keepaliveTimeoutSeconds);
+		if (eventSubHasConnected) {
+			logAlways("chat.eventsub.socket.refreshed", {
+				channel: config.channel,
+				resumed: Boolean(payload.resuming),
+			});
+		}
+		eventSubHasConnected = true;
 		const previousSocket = eventSubSocket;
 		eventSubReconnectUrl = undefined;
 		if (previousSocket && previousSocket !== payload.socket) previousSocket.close();
@@ -1355,12 +1572,32 @@ function processEventSubNotification(payload) {
 }
 
 function handleEventSubMessage(socket, data, resuming) {
+	if (eventSubSocket !== socket) return;
+	resetEventSubKeepaliveTimeout(socket);
 	let payload;
 	try {
 		payload = JSON.parse(data.toString());
 	} catch (error) {
 		log("chat.eventsub.invalid_message", { message: error.message });
 		return;
+	}
+	if (payload.metadata?.message_type === "session_keepalive") {
+		const now = Date.now();
+		const intervalMs = eventSubLastKeepaliveSocket === socket
+			&& Number.isFinite(eventSubLastKeepaliveAt)
+			? now - eventSubLastKeepaliveAt
+			: null;
+		eventSubLastKeepaliveSocket = socket;
+		eventSubLastKeepaliveAt = now;
+		if (logKeepalives) {
+			logAlways("chat.eventsub.keepalive.received", {
+				channel: config.channel,
+				intervalMs,
+				timeoutSeconds: eventSubKeepaliveSocket === socket
+					? eventSubKeepaliveTimeoutSeconds
+					: null,
+			});
+		}
 	}
 	try {
 		processEventSubNotification({ ...payload, socket, resuming });
@@ -1382,6 +1619,7 @@ async function connectTwitchChat(url, resuming = false) {
 	}
 	if (!resuming && eventSubSocket) {
 		const previousSocket = eventSubSocket;
+		clearEventSubKeepaliveTimeout(previousSocket);
 		eventSubSocket = undefined;
 		previousSocket.close();
 	}
@@ -1393,12 +1631,14 @@ async function connectTwitchChat(url, resuming = false) {
 			return;
 		}
 		const socket = new WebSocket(url || eventSubReconnectUrl || "wss://eventsub.wss.twitch.tv/ws");
+		clearEventSubKeepaliveTimeout(eventSubKeepaliveSocket);
 		eventSubSocket = socket;
 		socket.on("message", data => handleEventSubMessage(socket, data, resuming));
 		socket.on("error", error => {
 			log("chat.eventsub.socket.error", { message: error.message });
 		});
 		socket.on("close", () => {
+			clearEventSubKeepaliveTimeout(socket);
 			if (eventSubSocket !== socket) return;
 			eventSubSocket = undefined;
 			chatConnected = false;
@@ -1791,14 +2031,14 @@ async function handleApi(request, response, url) {
 		moderatorActions[url.pathname]();
 		return sendJson(response, 200, { ok: true, trackSelectionEnabled, requestsEnabled });
 	}
-	const completionMatch = url.pathname.match(/^\/api\/requests\/([0-9a-f-]+)\/complete$/i);
-	if (request.method === "POST" && completionMatch) {
+	const webCompletionMatch = url.pathname.match(/^\/api\/web\/requests\/([0-9a-f-]+)\/complete$/i);
+	if (request.method === "POST" && webCompletionMatch) {
 		const session = requireSession(request);
 		requireCsrf(request, session);
 		if (session.user.login.toLowerCase() !== config.channel.toLowerCase()) {
 			throw new HttpError(403, "Only the streamer can mark a request complete.");
 		}
-		completeRequest(completionMatch[1]);
+		completeRequest(webCompletionMatch[1]);
 		return sendJson(response, 200, { ok: true });
 	}
 	if (request.method === "POST" && url.pathname === "/api/logout") {
@@ -1911,6 +2151,7 @@ async function handleRequest(request, response) {
 }
 
 validateConfig();
+loadRequestState();
 ({ broadcaster: streamerAuthorization, chat: chatAuthorization } = loadAuthorizations());
 if (streamerAuthorization) {
 	log("streamer.authorization.loaded", { channel: config.channel });

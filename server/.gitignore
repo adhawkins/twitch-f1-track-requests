@@ -1,5 +1,7 @@
 .track-request-auth.json
 .track-request-auth.json.*.tmp
+.track-request-state.json
+.track-request-state.json.*.tmp
 /node_modules/
 config.json
 f1-track-requests.env
