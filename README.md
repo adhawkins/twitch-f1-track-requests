@@ -304,9 +304,12 @@ to chatters seen during the last 30 minutes (up to the 100 most recent); an
 assigned request counts toward that chatter's one-request limit. The moderator
 assignment checkbox and chatter list are available in the web request form.
 
-Requests, login sessions, and user request limits are held in memory and are
-cleared when the server restarts. Twitch account authorizations persist in
-`track-requests/.track-request-auth.json`.
+Track requests (including requester details), user request limits, and track
+selection/request-queue availability persist in `.track-request-state.json`
+beside `server.js`. The file is private, excluded by Git, and restored at startup;
+changes are sent to connected clients. Login sessions and recent chatter history
+remain in memory and are cleared when the server restarts. Twitch account
+authorizations persist separately in `.track-request-auth.json`.
 
 ### Stream Deck plugin
 

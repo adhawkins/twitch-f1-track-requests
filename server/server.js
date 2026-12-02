@@ -48,6 +48,7 @@ const whisperScopes = ["user:manage:whispers"];
 const chatBotScopes = ["user:bot"];
 const channelBotScopes = ["channel:bot"];
 const streamerAuthFile = path.join(__dirname, ".track-request-auth.json");
+const requestStateFile = path.join(__dirname, ".track-request-state.json");
 const sessionLifetime = 12 * 60 * 60 * 1000;
 const csrfHeader = "x-csrf-token";
 const sessions = new Map();
@@ -428,6 +429,99 @@ function loadAuthorizations() {
 	return { broadcaster, chat };
 }
 
+function persistRequestState(overrides = {}) {
+	const state = {
+		version: 1,
+		channel: config.channel.toLowerCase(),
+		requests: overrides.requests ?? requests,
+		requestedUsers: [...(overrides.requestedUsers ?? requestedUsers)],
+		trackSelectionEnabled: overrides.trackSelectionEnabled ?? trackSelectionEnabled,
+		requestsEnabled: overrides.requestsEnabled ?? requestsEnabled,
+	};
+	const temporaryFile = `${requestStateFile}.${process.pid}.${randomToken()}.tmp`;
+	try {
+		fs.writeFileSync(temporaryFile, `${JSON.stringify(state, null, 2)}\n`, {
+			encoding: "utf8",
+			flag: "wx",
+			mode: 0o600,
+		});
+		fs.chmodSync(temporaryFile, 0o600);
+		fs.renameSync(temporaryFile, requestStateFile);
+	} catch (error) {
+		try {
+			fs.unlinkSync(temporaryFile);
+		} catch (cleanupError) {
+			if (cleanupError.code !== "ENOENT") {
+				log("request.state.cleanup_error", { message: cleanupError.message });
+			}
+		}
+		throw new Error(`Could not securely save the track request state: ${error.message}`);
+	}
+}
+
+function loadRequestState() {
+	let contents;
+	try {
+		contents = fs.readFileSync(requestStateFile, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return;
+		throw new Error(`Could not read ${path.basename(requestStateFile)}: ${error.message}`);
+	}
+	try {
+		fs.chmodSync(requestStateFile, 0o600);
+	} catch (error) {
+		throw new Error(`Could not restrict access to ${path.basename(requestStateFile)}: ${error.message}`);
+	}
+
+	let storedState;
+	try {
+		storedState = JSON.parse(contents);
+	} catch {
+		throw new Error(`${path.basename(requestStateFile)} is not valid JSON. Fix or remove it to start with an empty track request state.`);
+	}
+	if (!storedState || storedState.version !== 1 || typeof storedState.channel !== "string") {
+		throw new Error(`${path.basename(requestStateFile)} has an invalid state. Remove it to start with an empty track request state.`);
+	}
+	if (storedState.channel.toLowerCase() !== config.channel.toLowerCase()) {
+		logAlways("request.state.channel_mismatch", {
+			configuredChannel: config.channel,
+			action: "ignoring stored request state",
+		});
+		return;
+	}
+	const isNullableString = value => value === null || typeof value === "string";
+	const validRequests = Array.isArray(storedState.requests) && storedState.requests.every(request =>
+		request && typeof request.id === "string"
+		&& typeof request.trackId === "string"
+		&& typeof request.trackName === "string"
+		&& typeof request.countryCode === "string"
+		&& typeof request.userId === "string"
+		&& isNullableString(request.requesterLogin)
+		&& typeof request.requestedBy === "string"
+		&& isNullableString(request.requestedFor)
+		&& isNullableString(request.requesterAvatarUrl)
+		&& typeof request.completed === "boolean"
+		&& typeof request.createdAt === "string"
+		&& (request.completedAt === undefined || typeof request.completedAt === "string"));
+	if (!validRequests || !Array.isArray(storedState.requestedUsers)
+		|| !storedState.requestedUsers.every(userId => typeof userId === "string")
+		|| typeof storedState.trackSelectionEnabled !== "boolean"
+		|| typeof storedState.requestsEnabled !== "boolean") {
+		throw new Error(`${path.basename(requestStateFile)} has invalid state data. Remove it to start with an empty track request state.`);
+	}
+
+	requests.push(...storedState.requests);
+	for (const userId of storedState.requestedUsers) requestedUsers.add(userId);
+	trackSelectionEnabled = storedState.trackSelectionEnabled;
+	requestsEnabled = storedState.requestsEnabled;
+	logAlways("request.state.loaded", {
+		requestCount: requests.length,
+		requestLimitCount: requestedUsers.size,
+		trackSelectionEnabled,
+		requestsEnabled,
+	});
+}
+
 function sendJson(response, status, value) {
 	response.writeHead(status, {
 		"Content-Type": "application/json; charset=utf-8",
@@ -550,6 +644,7 @@ function requireHttpApiToken(request) {
 function resetTrackList() {
 	const previousRequestCount = requests.length;
 	const previousLimitCount = requestedUsers.size;
+	persistRequestState({ requests: [], requestedUsers: new Set() });
 	requests.length = 0;
 	requestedUsers.clear();
 	broadcastApiConfigurationState();
@@ -559,6 +654,7 @@ function resetTrackList() {
 
 function allowNewRequests() {
 	const previousLimitCount = requestedUsers.size;
+	persistRequestState({ requestedUsers: new Set() });
 	requestedUsers.clear();
 	broadcastApiConfigurationState();
 	log("requests.reopened", { previousLimitCount, requestedTrackCount: requests.length });
@@ -567,6 +663,7 @@ function allowNewRequests() {
 
 function setTrackSelectionEnabled(enabled) {
 	const changed = trackSelectionEnabled !== enabled;
+	if (changed) persistRequestState({ trackSelectionEnabled: enabled });
 	trackSelectionEnabled = enabled;
 	if (changed) broadcastApiConfigurationState();
 	log("track-selection.updated", { enabled });
@@ -577,6 +674,7 @@ function setTrackSelectionEnabled(enabled) {
 
 function setRequestsEnabled(enabled) {
 	const changed = requestsEnabled !== enabled;
+	if (changed) persistRequestState({ requestsEnabled: enabled });
 	requestsEnabled = enabled;
 	if (changed) broadcastApiConfigurationState();
 	log("requests.updated", { enabled });
@@ -589,8 +687,14 @@ function completeRequest(requestId) {
 	const item = requests.find(entry => entry.id === requestId);
 	if (!item) throw new HttpError(404, "That track request no longer exists.");
 	if (!item.completed) {
+		const completedAt = new Date().toISOString();
+		persistRequestState({
+			requests: requests.map(request => request === item
+				? { ...request, completed: true, completedAt }
+				: request),
+		});
 		item.completed = true;
-		item.completedAt = new Date().toISOString();
+		item.completedAt = completedAt;
 		broadcastApiConfigurationState();
 	}
 	return item;
@@ -1048,7 +1152,7 @@ function createTrackRequest(actor, track, moderator, source = "chat", assignedUs
 		log("request.rejected", { reason: "track-unavailable", trackId: track.id, source });
 		throw new HttpError(409, "That track has already been requested.");
 	}
-	requests.push({
+	const request = {
 		id: crypto.randomUUID(),
 		trackId: track.id,
 		trackName: track.name,
@@ -1060,7 +1164,14 @@ function createTrackRequest(actor, track, moderator, source = "chat", assignedUs
 		requesterAvatarUrl: requester.profileImageUrl || null,
 		completed: false,
 		createdAt: new Date().toISOString(),
+	};
+	const nextRequestedUsers = new Set(requestedUsers);
+	nextRequestedUsers.add(requester.id);
+	persistRequestState({
+		requests: [...requests, request],
+		requestedUsers: nextRequestedUsers,
 	});
+	requests.push(request);
 	requestedUsers.add(requester.id);
 	broadcastApiConfigurationState();
 	log("request.accepted", {
@@ -2007,6 +2118,7 @@ async function handleRequest(request, response) {
 }
 
 validateConfig();
+loadRequestState();
 ({ broadcaster: streamerAuthorization, chat: chatAuthorization } = loadAuthorizations());
 if (streamerAuthorization) {
 	log("streamer.authorization.loaded", { channel: config.channel });
