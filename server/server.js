@@ -2031,14 +2031,14 @@ async function handleApi(request, response, url) {
 		moderatorActions[url.pathname]();
 		return sendJson(response, 200, { ok: true, trackSelectionEnabled, requestsEnabled });
 	}
-	const completionMatch = url.pathname.match(/^\/api\/requests\/([0-9a-f-]+)\/complete$/i);
-	if (request.method === "POST" && completionMatch) {
+	const webCompletionMatch = url.pathname.match(/^\/api\/web\/requests\/([0-9a-f-]+)\/complete$/i);
+	if (request.method === "POST" && webCompletionMatch) {
 		const session = requireSession(request);
 		requireCsrf(request, session);
 		if (session.user.login.toLowerCase() !== config.channel.toLowerCase()) {
 			throw new HttpError(403, "Only the streamer can mark a request complete.");
 		}
-		completeRequest(completionMatch[1]);
+		completeRequest(webCompletionMatch[1]);
 		return sendJson(response, 200, { ok: true });
 	}
 	if (request.method === "POST" && url.pathname === "/api/logout") {

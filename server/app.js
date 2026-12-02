@@ -240,7 +240,7 @@ function renderRequests() {
 			complete.addEventListener("click", async () => {
 				complete.disabled = true;
 				try {
-					await api(`/api/requests/${encodeURIComponent(request.id)}/complete`, { method: "POST" });
+					await api(`/api/web/requests/${encodeURIComponent(request.id)}/complete`, { method: "POST" });
 					await refresh();
 					showNotice(`${request.trackName} added to the track list.`);
 				} catch (error) {
