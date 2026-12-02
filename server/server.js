@@ -1029,11 +1029,12 @@ function resolveRequestedTrack(trackName) {
 
 function createTrackRequest(actor, track, moderator, source = "chat", assignedUser) {
 	const requester = assignedUser || actor;
+	const isChannelOwner = actor.login.toLowerCase() === config.channel.toLowerCase();
 	if (!trackSelectionEnabled) {
 		log("request.rejected", { reason: "track-selection-disabled", trackId: track.id, source });
 		throw new HttpError(409, "Track selection is currently disabled.");
 	}
-	if (!requestsEnabled) {
+	if (!requestsEnabled && !isChannelOwner) {
 		log("request.rejected", { reason: "requests-disabled", trackId: track.id, source });
 		throw new HttpError(409, "New track requests are currently disabled.");
 	}

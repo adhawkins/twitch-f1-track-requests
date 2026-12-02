@@ -228,8 +228,9 @@ available again, and clears viewer limits. Allowing new requests clears viewer
 limits while keeping the current queue intact.
 Disabling track selection hides the picker and rejects requests from both chat
 and the web form. Disabling new requests keeps the web interface and picker
-visible but rejects new requests from chat and the web form. These switches are
-independent and reset to enabled when the server restarts.
+visible and rejects new requests from chat and the web form, except requests
+submitted by the channel owner. These switches are independent and reset to
+enabled when the server restarts.
 
 The specific request ID is the `id` field on an item returned by
 `GET /api/state`. The `complete-next` endpoint completes the next request that
