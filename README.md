@@ -64,6 +64,16 @@ node server.js --verbose
 
 When using the npm start script, pass the option through with
 `npm start -- --verbose`. Server errors remain logged without this option.
+To log each Twitch EventSub keepalive and the interval since the previous one,
+start the server with `--log-keepalives`. This can be used without `--verbose`:
+
+```sh
+node server.js --log-keepalives
+```
+
+With npm, use `npm start -- --log-keepalives`. Keepalive timeout and socket
+refresh events continue to be logged without either option.
+
 To enable browser diagnostics, add the `verbose` query parameter to the page
 URL, for example `https://trackrequests.gently.org.uk:7000/?verbose`, then check
 the browser developer console. Remove the parameter to disable browser logs.

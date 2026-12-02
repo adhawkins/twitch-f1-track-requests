@@ -38,6 +38,7 @@ const tracks = [
 	{ id: "imola", name: "Imola", countryCode: "IT" },
 ];
 const verbose = process.argv.includes("--verbose");
+const logKeepalives = process.argv.includes("--log-keepalives");
 const clientId = config.twitch && config.twitch.clientId;
 const clientSecret = config.twitch && config.twitch.clientSecret;
 const baseUrl = config.baseUrl;
@@ -224,6 +225,8 @@ let eventSubReconnectUrl;
 let eventSubKeepaliveTimer;
 let eventSubKeepaliveSocket;
 let eventSubKeepaliveTimeoutSeconds;
+let eventSubLastKeepaliveSocket;
+let eventSubLastKeepaliveAt;
 let eventSubHasConnected = false;
 const eventSubKeepaliveGraceMs = 2000;
 let whisperSendQueue = Promise.resolve();
@@ -1290,6 +1293,10 @@ function clearEventSubKeepaliveTimeout(socket) {
 	eventSubKeepaliveTimer = undefined;
 	eventSubKeepaliveSocket = undefined;
 	eventSubKeepaliveTimeoutSeconds = undefined;
+	if (eventSubLastKeepaliveSocket === socket) {
+		eventSubLastKeepaliveSocket = undefined;
+		eventSubLastKeepaliveAt = undefined;
+	}
 }
 
 function resetEventSubKeepaliveTimeout(socket) {
@@ -1320,6 +1327,8 @@ function startEventSubKeepaliveTimeout(socket, timeoutSeconds) {
 	clearEventSubKeepaliveTimeout(eventSubKeepaliveSocket);
 	eventSubKeepaliveSocket = socket;
 	eventSubKeepaliveTimeoutSeconds = timeoutSeconds;
+	eventSubLastKeepaliveSocket = socket;
+	eventSubLastKeepaliveAt = undefined;
 	resetEventSubKeepaliveTimeout(socket);
 }
 
@@ -1426,6 +1435,24 @@ function handleEventSubMessage(socket, data, resuming) {
 	} catch (error) {
 		log("chat.eventsub.invalid_message", { message: error.message });
 		return;
+	}
+	if (payload.metadata?.message_type === "session_keepalive") {
+		const now = Date.now();
+		const intervalMs = eventSubLastKeepaliveSocket === socket
+			&& Number.isFinite(eventSubLastKeepaliveAt)
+			? now - eventSubLastKeepaliveAt
+			: null;
+		eventSubLastKeepaliveSocket = socket;
+		eventSubLastKeepaliveAt = now;
+		if (logKeepalives) {
+			logAlways("chat.eventsub.keepalive.received", {
+				channel: config.channel,
+				intervalMs,
+				timeoutSeconds: eventSubKeepaliveSocket === socket
+					? eventSubKeepaliveTimeoutSeconds
+					: null,
+			});
+		}
 	}
 	try {
 		processEventSubNotification({ ...payload, socket, resuming });
