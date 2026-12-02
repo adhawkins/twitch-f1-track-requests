@@ -258,6 +258,7 @@ requirements. Viewers can request a track with:
 !track <track name>
 !added <track name>
 !tracks
+!trackrequests
 !tracksclear
 !tracksnewrequests
 !trackselectionoff
@@ -275,7 +276,9 @@ whispers from strangers.
 
 `!tracksclear` clears the track list and resets request limits.
 `!tracksnewrequests` resets request limits while keeping the current track list.
-These commands and the track-selection/request availability switches are
+`!trackrequests` lists requested tracks, who requested them, and whether each
+track has been marked as added.
+The reset commands and the track-selection/request availability switches are
 available to channel moderators only. `!trackselectionoff` and
 `!trackselectionon` disable and enable the track picker for everyone.
 `!requestsdisable` and `!requestsenable` disable and enable new requests without

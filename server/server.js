@@ -956,6 +956,34 @@ function queueTrackList(displayName) {
 	for (const message of messages) queueChatMessage(message);
 }
 
+function queueTrackRequests(displayName) {
+	if (!requests.length) {
+		queueChatMessage(`@${displayName}, no tracks have been requested.`);
+		return;
+	}
+	const messages = [];
+	const prefixes = [`@${displayName}, track requests: `, "Track requests (cont.): "];
+	let prefix = prefixes[0];
+	let current = prefix;
+	for (const request of requests) {
+		const requester = request.requestedFor
+			? `${request.requestedBy} for ${request.requestedFor}`
+			: request.requestedBy;
+		const status = request.completed ? " [added]" : "";
+		const entry = `${request.trackName} (requested by ${requester})${status}`;
+		const separator = current === prefix ? "" : "; ";
+		if (current.length + separator.length + entry.length > 450 && current !== prefix) {
+			messages.push(current);
+			prefix = prefixes[1];
+			current = prefix;
+		}
+		const nextSeparator = current === prefix ? "" : "; ";
+		current += `${nextSeparator}${entry}`;
+	}
+	if (current !== prefix) messages.push(current);
+	for (const message of messages) queueChatMessage(message);
+}
+
 function recordRecentChatter(tags, username) {
 	const userId = tags["user-id"];
 	if (!userId) return;
@@ -1233,6 +1261,10 @@ async function handleChatMessage(tags, username, message) {
 		queueTrackList(tags["display-name"] || username);
 		return;
 	}
+	if (/^!trackrequests\s*$/i.test(message)) {
+		queueTrackRequests(tags["display-name"] || username);
+		return;
+	}
 	const addedCommand = message.match(/^!added(?:\s+(.+))?$/i);
 	if (addedCommand) {
 		const displayName = tags["display-name"] || username;
@@ -1291,6 +1323,7 @@ async function handleChatMessage(tags, username, message) {
 			"!track <track name> - request a track.",
 			"!track <track name> @username - request a track for a recent chatter (moderators only).",
 			"!tracks - list the configured tracks.",
+			"!trackrequests - list requested tracks and who requested them.",
 			"!added <track name> - mark a queued track as added (moderators only).",
 			"!tracksclear - clear the track list and reset request limits (moderators only).",
 			"!tracksnewrequests - reset request limits and keep the current queue (moderators only).",
